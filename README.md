@@ -155,6 +155,8 @@ Other regions (CA/EU) are unchanged and still use bluelinky's built-in methods.
 
 ## Known Issues
 
+**Canada isn't expected to work at the moment** — confirmed for Kia, and very likely for Hyundai too. Canada's sign-in now uses a new login endpoint, requires a device ID, and asks a new device for a one-time code by email or text. bluelinky, the library this plugin uses outside the US, supports none of that, including its latest release. The sign-in fails, and the log says so plainly rather than reporting that the account has no vehicles. It isn't a VIN or config problem. Tracked in [#1](https://github.com/cnpittman/homebridge-bluelink-3.0/issues/1).
+
 **Status refresh delay** — status is read from Hyundai's cache every `statusInterval` minutes (15 by default, minimum 5), so changes made elsewhere (Bluelink app, key fob) can take that long to appear. See [Keeping status current](#keeping-status-current).
 
 **One request at a time** — Hyundai tracks a single outstanding remote request per vehicle; while one is queued the official app reports `[HT_533] a previous request is pending`. A forced status refresh is itself a remote request, so it can't be used to confirm a command that's still in flight.

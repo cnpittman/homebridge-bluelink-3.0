@@ -89,25 +89,47 @@ export class HyundaiPlatform implements DynamicPlatformPlugin {
     // bluelinky's US client only knows Hyundai's service - Kia runs a
     // separate one in the US - so this pairing otherwise dies on a bare
     // "Constructor kia is not managed". The schema still offers Kia, since
-    // Canada and Europe do support it.
+    // bluelinky's European client supports it.
     if (
       this.config.credentials.region === 'US' &&
       this.config.credentials.brand === 'kia'
     ) {
       this.log.error(
         'Kia is not supported in the US region - only Hyundai is. Kia works ' +
-          'in Canada and Europe.',
+          'in Europe; Canada is not currently working for either brand ' +
+          '(https://github.com/cnpittman/homebridge-bluelink-3.0/issues/1).',
       );
       return;
     }
 
-    const client = new BlueLinky(this.config.credentials);
+    const brand = brandName(this.config.credentials.brand);
+    const client = new BlueLinky({
+      ...this.config.credentials,
+      // Logged in below instead, so the outcome can be read - see attemptLogin.
+      autoLogin: false,
+    });
 
-    // bluelinky logs in exactly once, at construction. Until a login
-    // succeeds the cached accessories are in HomeKit with no handlers behind
-    // them, so a tap on the lock shows it locking while nothing is sent - and
-    // without a retry that lasted until Homebridge restarted. The usual
-    // trigger is a Pi that boots faster than the router after a power cut.
+    // bluelinky reports a login three different ways depending on region.
+    // The US and European clients throw, which bluelinky emits as 'error'
+    // and returns. The Canadian client swallows its failure and returns the
+    // string "error: ..." - then fetches vehicles with no session, swallows
+    // that failure too, and emits 'ready' with an empty list. Judged by the
+    // events, a Canadian account that could not sign in looked exactly like
+    // one with no cars, and was retried forever. So decide from what login()
+    // returns, and take only the vehicle list from the events.
+    let vehicles: Vehicle[] = [];
+    client.on('ready', ready => {
+      vehicles = ready;
+    });
+    // Handled from login()'s result below. The listener is still needed:
+    // emitting 'error' with none attached would throw inside bluelinky.
+    client.on('error', () => undefined);
+
+    // Until a login succeeds the cached accessories are in HomeKit with no
+    // handlers behind them, so a tap on the lock shows it locking while
+    // nothing is sent - and without a retry that lasted until Homebridge
+    // restarted. The usual trigger is a Pi that boots faster than the router
+    // after a power cut.
     let loginRetryMs = 0;
     const retryLogin = (reason: string): void => {
       loginRetryMs = loginRetryMs
@@ -116,21 +138,45 @@ export class HyundaiPlatform implements DynamicPlatformPlugin {
       this.log.warn(
         `${reason} - retrying in ${Math.round(loginRetryMs / 60000)} min`,
       );
-      setTimeout(() => client.login(), loginRetryMs).unref?.();
+      setTimeout(() => void attemptLogin(), loginRetryMs).unref?.();
     };
 
-    client.on('ready', vehicles => {
-      this.log.debug('Client Ready');
+    const attemptLogin = async (): Promise<void> => {
+      vehicles = [];
+      // Never rejects - bluelinky catches internally - but be sure of it.
+      const result: unknown = await client.login().catch(error => error);
+
+      // US and Europe: the login threw.
+      if (result instanceof Error) {
+        if (isLoginRejected(result)) {
+          // Retrying cannot fix a wrong password, and repeated failed logins
+          // against the account are best avoided.
+          this.log.error(
+            `${brand} rejected the login - check the username, password ` +
+              'and region, then restart Homebridge.',
+            result,
+          );
+          return;
+        }
+        this.log.error('Client Error', result);
+        retryLogin('Login failed');
+        return;
+      }
+
+      // Canada: the login failed and said so only in its return value.
+      if (typeof result === 'string' && result.startsWith('error:')) {
+        this.onSwallowedLoginFailure(result, brand, retryLogin);
+        return;
+      }
+
       // An account with no vehicles at all is not a state anyone configures
       // a VIN for, so treat it as a bad response and ask again rather than
       // concluding every configured vehicle has gone.
       if (!vehicles.length) {
-        retryLogin('Hyundai returned no vehicles for this account');
+        retryLogin(`${brand} returned no vehicles for this account`);
         return;
       }
-      // One vehicle failing must not stop the rest being set up. Errors
-      // thrown in here would otherwise surface as unhandled rejections, since
-      // this runs on an event callback.
+      // One vehicle failing must not stop the rest being set up.
       for (const { vin, maxRange } of this.config.vehicles) {
         try {
           this.setUpVehicle(client, vin, maxRange);
@@ -138,21 +184,7 @@ export class HyundaiPlatform implements DynamicPlatformPlugin {
           this.log.error(`Failed to set up vehicle ${vin}`, e);
         }
       }
-    });
-    client.on('error', err => {
-      if (isLoginRejected(err)) {
-        // Retrying cannot fix a wrong password, and repeated failed logins
-        // against the account are best avoided.
-        this.log.error(
-          'Hyundai rejected the login - check the username, password and ' +
-            'region, then restart Homebridge.',
-          err,
-        );
-        return;
-      }
-      this.log.error('Client Error', err);
-      retryLogin('Login failed');
-    });
+    };
 
     const uuids = (<HyundaiConfig>this.config).vehicles?.map(({ vin }) =>
       this.api.hap.uuid.generate(vin),
@@ -168,6 +200,41 @@ export class HyundaiPlatform implements DynamicPlatformPlugin {
         );
       }
     }
+
+    void attemptLogin();
+  }
+
+  // The Canadian client's login failure, which arrives as "error: <reason>"
+  // rather than as a thrown error, so isLoginRejected never sees it.
+  private onSwallowedLoginFailure(
+    result: string,
+    brand: string,
+    retryLogin: (reason: string) => void,
+  ): void {
+    const reason = result.replace(/^error:\s*/, '');
+    if (isTransientLoginError(reason)) {
+      retryLogin(`Could not reach ${brand} (${reason})`);
+      return;
+    }
+    // The server answered and refused. Repeating that on a timer risks
+    // locking the account, which Canada's service does after repeated
+    // failed sign-ins.
+    if (this.config.credentials.region === 'CA') {
+      this.log.error(
+        `${brand} Canada did not accept the sign-in (${reason}). Its sign-in ` +
+          'now requires a device ID and, for a new device, a one-time code ' +
+          'sent by email or text. bluelinky, the library this plugin uses ' +
+          'outside the US, supports neither, so this is most likely not a ' +
+          'problem with your username, password or VIN. Not retrying, to ' +
+          'avoid locking the account. Details: ' +
+          'https://github.com/cnpittman/homebridge-bluelink-3.0/issues/1',
+      );
+      return;
+    }
+    this.log.error(
+      `${brand} did not accept the sign-in (${reason}) - check the ` +
+        'username, password and region, then restart Homebridge.',
+    );
   }
 
   private setUpVehicle(
@@ -262,6 +329,19 @@ function isLoginRejected(error: unknown): boolean {
     status !== 408 &&
     status !== 429
   );
+}
+
+// Failures that can clear up by themselves: no network yet, DNS, a dropped
+// connection, a timeout, or the server being briefly unavailable. Anything
+// else is the server answering and saying no.
+function isTransientLoginError(reason: string): boolean {
+  return /ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|socket hang up|timed? ?out|Response code (5\d\d|408|429)/i.test(
+    reason,
+  );
+}
+
+function brandName(brand: string | undefined): string {
+  return brand === 'kia' ? 'Kia' : 'Hyundai';
 }
 
 function redactCredentials(config: HyundaiConfig): HyundaiConfig {

@@ -43,7 +43,7 @@
             "type": "string",
             "required": true,
             "default": "hyundai",
-            "description": "Kia is supported in Canada and Europe only. In the United States, only Hyundai works.",
+            "description": "Kia works in Europe. In the United States only Hyundai works, and Canada is not currently working for either brand (see issue #1 on GitHub).",
             "oneOf": [
               {
                 "title": "Hyundai",
