@@ -1,6 +1,9 @@
 import { Logger } from 'homebridge';
 import AmericanVehicle from 'bluelinky/dist/vehicles/american.vehicle';
-import { VehicleStartOptions } from 'bluelinky/dist/interfaces/common.interfaces';
+import {
+  VehicleStartOptions,
+  VehicleStatus,
+} from 'bluelinky/dist/interfaces/common.interfaces';
 
 // Hyundai's US backend accepts a lock/unlock/start/stop request and returns
 // 200 immediately, but that only means the request was queued - not that the
@@ -47,9 +50,35 @@ const CONFIRM_DELAY_MS = 90000;
 const TRANSACTION_POLL_MS = 5000;
 const TRANSACTION_TIMEOUT_MS = 120000;
 
+// The parts of Hyundai's raw vehicleStatus that bluelinky's parser reads.
+// Flags such as doorOpen come back as 0/1 numbers, hence the coercions in
+// toVehicleStatus.
 interface RawVehicleStatus {
   doorLock?: boolean;
   engine?: boolean;
+  acc?: boolean;
+  hoodOpen?: boolean;
+  trunkOpen?: boolean;
+  doorOpen?: Record<
+    'frontRight' | 'frontLeft' | 'backLeft' | 'backRight',
+    number | boolean
+  >;
+  tirePressureLamp?: Record<string, number | boolean>;
+  airCtrlOn?: boolean;
+  steerWheelHeat?: number | boolean;
+  sideBackWindowHeat?: number | boolean;
+  defrost?: boolean;
+  airTemp?: { value?: number; unit?: number };
+  dte?: { value?: number };
+  evStatus?: {
+    batteryCharge?: boolean;
+    batteryStatus?: number;
+    drvDistance?: {
+      rangeByFuel?: { totalAvailableRange?: { value?: number } };
+    }[];
+  };
+  battery?: { batSoc?: number };
+  dateTime?: string;
 }
 
 export class CommandFailedError extends Error {}
@@ -413,9 +442,21 @@ export class UsCommandClient {
     return status !== undefined && !!status.engine === on;
   }
 
-  private async fetchVehicleStatus(
-    refresh: boolean,
-  ): Promise<RawVehicleStatus | undefined> {
+  // Vehicle status, in the same shape bluelinky's own status() produces.
+  //
+  // Status reads used to go through bluelinky, which sends its own header set
+  // - 'access_token' rather than 'accessToken', no clientSecret, and the
+  // telematics generation it guesses (2) rather than the vehicle's (3 here).
+  // Hyundai began answering those reads with an empty body, which bluelinky
+  // then failed to parse ("Unexpected end of JSON input") on every poll, while
+  // commands sent with the headers below kept working. The empty body was
+  // all there was to see, because bluelinky discards the HTTP status. Reads
+  // now use the same headers as commands, and a failure reports its status.
+  async status(refresh: boolean): Promise<VehicleStatus> {
+    return toVehicleStatus(await this.readVehicleStatus(refresh));
+  }
+
+  private async readVehicleStatus(refresh: boolean): Promise<RawVehicleStatus> {
     const response = await this.request(
       'GET',
       'rcs/rvs/vehicleStatus',
@@ -423,10 +464,31 @@ export class UsCommandClient {
       { REFRESH: refresh ? 'true' : 'false' },
     );
     const text = await safeText(response);
+    if (!response.ok || !text) {
+      throw new Error(
+        `Vehicle status HTTP ${response.status}` +
+          (text ? `: ${text.slice(0, 200)}` : ' with an empty body'),
+      );
+    }
+    let status: RawVehicleStatus | undefined;
     try {
-      return JSON.parse(text)?.vehicleStatus;
+      status = JSON.parse(text)?.vehicleStatus;
     } catch {
-      this.log.warn('Failed to parse vehicle status response', text);
+      throw new Error(`Vehicle status was not JSON: ${text.slice(0, 200)}`);
+    }
+    if (!status) {
+      throw new Error(`Vehicle status response had no vehicleStatus`);
+    }
+    return status;
+  }
+
+  private async fetchVehicleStatus(
+    refresh: boolean,
+  ): Promise<RawVehicleStatus | undefined> {
+    try {
+      return await this.readVehicleStatus(refresh);
+    } catch (error) {
+      this.log.warn('Failed to read vehicle status', error);
       return undefined;
     }
   }
@@ -508,6 +570,52 @@ export class UsCommandClient {
 // -5, which is wrong for half the year and for anyone outside US Eastern.
 function localUtcOffsetHours(): number {
   return -Math.round(new Date().getTimezoneOffset() / 60);
+}
+
+// Mirrors bluelinky's US status() parser field for field, so the services see
+// exactly what they saw before status reads moved here.
+function toVehicleStatus(raw: RawVehicleStatus): VehicleStatus {
+  const lamp = raw.tirePressureLamp;
+  return {
+    chassis: {
+      hoodOpen: raw.hoodOpen as boolean,
+      trunkOpen: raw.trunkOpen as boolean,
+      locked: raw.doorLock as boolean,
+      openDoors: {
+        frontRight: !!raw.doorOpen?.frontRight,
+        frontLeft: !!raw.doorOpen?.frontLeft,
+        backLeft: !!raw.doorOpen?.backLeft,
+        backRight: !!raw.doorOpen?.backRight,
+      },
+      tirePressureWarningLamp: {
+        rearLeft: !!lamp?.tirePressureWarningLampRearLeft,
+        frontLeft: !!lamp?.tirePressureWarningLampFrontLeft,
+        frontRight: !!lamp?.tirePressureWarningLampFrontRight,
+        rearRight: !!lamp?.tirePressureWarningLampRearRight,
+        all: !!lamp?.tirePressureWarningLampAll,
+      },
+    },
+    climate: {
+      active: raw.airCtrlOn as boolean,
+      steeringwheelHeat: !!raw.steerWheelHeat,
+      sideMirrorHeat: false,
+      rearWindowHeat: !!raw.sideBackWindowHeat,
+      defrost: raw.defrost as boolean,
+      temperatureSetpoint: raw.airTemp?.value as number,
+      temperatureUnit: raw.airTemp?.unit as number,
+    },
+    engine: {
+      ignition: raw.engine as boolean,
+      accessory: raw.acc as boolean,
+      // EVs report range under evStatus; everything else as distance to empty.
+      range: (raw.evStatus?.drvDistance?.[0]?.rangeByFuel?.totalAvailableRange
+        ?.value || raw.dte?.value) as number,
+      charging: raw.evStatus?.batteryCharge,
+      batteryCharge12v: raw.battery?.batSoc,
+      batteryChargeHV: raw.evStatus?.batteryStatus,
+    },
+    lastupdate: raw.dateTime ? new Date(raw.dateTime) : null,
+  };
 }
 
 function extractTransactionId(response: Response): string | undefined {

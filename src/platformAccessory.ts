@@ -137,8 +137,13 @@ export class VehicleAccessory extends EventEmitter {
     }
 
     this.isFetching = true;
-    this.vehicle
-      .status({ refresh: force, parsed: true })
+    // US status reads go through the same client as commands, whose headers
+    // Hyundai still answers - see UsCommandClient.status. Other regions keep
+    // bluelinky's.
+    const read = this.usCommandClient
+      ? this.usCommandClient.status(force)
+      : this.vehicle.status({ refresh: force, parsed: true });
+    read
       .then(response => {
         this.platform.log.debug('Received status update', response);
         this.backoffMs = 0;
