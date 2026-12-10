@@ -8,6 +8,7 @@ import { HyundaiConfig } from './config';
 import { HyundaiPlatform } from './platform';
 import initServices from './services';
 import { UsCommandClient } from './services/usCommandClient';
+import { brandName, withTimeout } from './util';
 
 // Two very different reads share one endpoint:
 //
@@ -36,6 +37,11 @@ const MIN_FORCE_REFRESH_INTERVAL_MIN = 60;
 const INITIAL_BACKOFF_MS = 1000 * 60;
 const MAX_BACKOFF_MS = 1000 * 60 * 60;
 
+// Backstop for a status read that never finishes. A forced refresh takes up
+// to a minute, and the US client may also refresh its token and look up the
+// telematics generation first, so allow well beyond that.
+const STATUS_TIMEOUT_MS = 1000 * 60 * 5;
+
 // config.json is hand-editable, so a value here can be a string, or nonsense.
 // Anything not a usable number falls back to the default: NaN would otherwise
 // reach setInterval, which treats it as zero and polls on every tick.
@@ -49,6 +55,9 @@ function minutesFromConfig(value: unknown, fallback: number): number {
 
 export class VehicleAccessory extends EventEmitter {
   private isFetching = false;
+  // A post-command read requested while another read was running, to be
+  // made once that one finishes. See fetchStatus.
+  private queuedFetch?: { force: boolean };
   private backoffUntil = 0;
   private backoffMs = 0;
   private _usCommandClient?: UsCommandClient;
@@ -125,11 +134,20 @@ export class VehicleAccessory extends EventEmitter {
     forceTimer?.unref?.();
   }
 
-  fetchStatus(force = false): void {
+  // `afterCommand` is for the read that follows a command, which is what
+  // corrects HomeKit to what the car actually did. Routine polls are simply
+  // dropped while another read is running or while backing off, but this one
+  // must not be: a read already in flight may have started before the
+  // command took effect, and skipping it left the tile showing the old state
+  // until the next poll, up to an hour away while backing off.
+  fetchStatus(force = false, afterCommand = false): void {
     if (this.isFetching) {
+      if (afterCommand) {
+        this.queuedFetch = { force: force || !!this.queuedFetch?.force };
+      }
       return;
     }
-    if (Date.now() < this.backoffUntil) {
+    if (!afterCommand && Date.now() < this.backoffUntil) {
       this.platform.log.debug(
         'Skipping status fetch, backing off after errors',
       );
@@ -143,7 +161,7 @@ export class VehicleAccessory extends EventEmitter {
     const read = this.usCommandClient
       ? this.usCommandClient.status(force)
       : this.vehicle.status({ refresh: force, parsed: true });
-    read
+    withTimeout(read, STATUS_TIMEOUT_MS, 'Status read')
       .then(response => {
         this.platform.log.debug('Received status update', response);
         this.backoffMs = 0;
@@ -164,13 +182,21 @@ export class VehicleAccessory extends EventEmitter {
       })
       .finally(() => {
         this.isFetching = false;
+        const queued = this.queuedFetch;
+        this.queuedFetch = undefined;
+        if (queued) {
+          this.fetchStatus(queued.force, true);
+        }
       });
   }
 
   setInformation(): void {
     this.accessory
       ?.getService(this.platform.Service.AccessoryInformation)
-      ?.setCharacteristic(this.platform.Characteristic.Manufacturer, 'Hyundai')
+      ?.setCharacteristic(
+        this.platform.Characteristic.Manufacturer,
+        brandName(this.platform.config.credentials?.brand),
+      )
       .setCharacteristic(
         this.platform.Characteristic.Model,
         this.accessory.context.device.name,

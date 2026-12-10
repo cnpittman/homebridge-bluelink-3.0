@@ -23,9 +23,9 @@ import {
 // what we saw: the request authenticates and queues, but the command itself
 // is never authorised, so the vehicle ignores it.
 //
-// So this client mirrors that Python implementation rather than bluelinky
-// for the four commands. Status reads still go through bluelinky, which
-// works fine.
+// So this client mirrors that Python implementation rather than bluelinky,
+// for the four commands and - since Hyundai stopped answering bluelinky's
+// status headers too - for status reads.
 const CLIENT_ID = 'm66129Bb-em93-SPAHYN-bZ91-am4540zp19920';
 const CLIENT_SECRET = 'v558o935-6nne-423i-baa8';
 const USER_AGENT =
@@ -49,6 +49,13 @@ const CONFIRM_DELAY_MS = 90000;
 // be polled at a normal rate without competing with the command itself.
 const TRANSACTION_POLL_MS = 5000;
 const TRANSACTION_TIMEOUT_MS = 120000;
+
+// fetch has no timeout of its own, so a request Hyundai never answers would
+// wait forever - and with it the status poll or command waiting on it, which
+// stops every later poll or command for that vehicle until Homebridge
+// restarts. Long enough for a forced refresh, which wakes the car over
+// cellular and takes up to a minute.
+const REQUEST_TIMEOUT_MS = 120000;
 
 // The parts of Hyundai's raw vehicleStatus that bluelinky's parser reads.
 // Flags such as doorOpen come back as 0/1 numbers, hence the coercions in
@@ -86,6 +93,7 @@ export class CommandFailedError extends Error {}
 export class UsCommandClient {
   private generation?: string;
   private generationLookup?: Promise<string>;
+  private signIn?: Promise<void>;
 
   constructor(
     private readonly vehicle: AmericanVehicle,
@@ -126,7 +134,7 @@ export class UsCommandClient {
       // look up a user literally named "name%40example.com" and answer
       // "NO DATA FOUND TO PERFORM THIS OPERATION".
       const username = this.vehicle.userConfig.username ?? '';
-      await this.vehicle.controller.refreshAccessToken();
+      await this.ensureSession();
 
       const url =
         `${this.vehicle.controller.environment.baseUrl}` +
@@ -134,7 +142,11 @@ export class UsCommandClient {
       const headers = this.getAccountHeaders();
       this.log.debug(`GET ${url}`, JSON.stringify(redactHeaders(headers)));
 
-      const response = await fetch(url, { method: 'GET', headers });
+      const response = await fetch(url, {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
       const text = await safeText(response);
       // Deliberately not logging the body. This response carries the account
       // holder's address, phone number and billing account, plus the same
@@ -502,22 +514,73 @@ export class UsCommandClient {
     // generation once between them. Anything else looks it up per request.
     knownGeneration?: string,
   ): Promise<Response> {
-    await this.vehicle.controller.refreshAccessToken();
+    await this.ensureSession();
 
     const generation = knownGeneration ?? (await this.getGeneration());
-    const headers = { ...this.getHeaders(generation), ...extraHeaders };
     const url = `${this.vehicle.controller.environment.baseUrl}/ac/v2/${path}`;
-    this.log.debug(
-      `${method} ${url}`,
-      JSON.stringify(redactHeaders(headers)),
-      body ? JSON.stringify(body) : '',
-    );
+    const send = (): Promise<Response> => {
+      // Rebuilt per attempt, so a retry carries the new token.
+      const headers = { ...this.getHeaders(generation), ...extraHeaders };
+      this.log.debug(
+        `${method} ${url}`,
+        JSON.stringify(redactHeaders(headers)),
+        body ? JSON.stringify(body) : '',
+      );
+      return fetch(url, {
+        method,
+        headers,
+        body: body ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+    };
 
-    return fetch(url, {
-      method,
-      headers,
-      body: body ? JSON.stringify(body) : undefined,
-    });
+    const response = await send();
+    // A token can stop working before the expiry bluelinky tracks - Hyundai
+    // ends sessions server side - and bluelinky only refreshes by the clock,
+    // so every request would keep failing until Homebridge restarted. Sign
+    // in again once and retry.
+    if (response.status !== 401) {
+      return response;
+    }
+    await safeText(response);
+    this.log.warn('Hyundai rejected the session token, signing in again');
+    await this.signInAgain();
+    return send();
+  }
+
+  // bluelinky refreshes the US token shortly before it expires, but if that
+  // refresh is refused - an expired or revoked refresh token - it throws, and
+  // keeps throwing on every later call, because the stale refresh token is
+  // never replaced. Status polls then backed off to hourly failures and every
+  // command failed, for as long as Homebridge ran. A fresh sign-in replaces
+  // both tokens.
+  private async ensureSession(): Promise<void> {
+    try {
+      await this.vehicle.controller.refreshAccessToken();
+    } catch (error) {
+      this.log.warn('Could not refresh the Hyundai session, signing in again');
+      this.log.debug('Token refresh error', error);
+      await this.signInAgain();
+    }
+  }
+
+  // Shared, so overlapping requests that all find the session dead sign in
+  // once rather than once each.
+  private signInAgain(): Promise<void> {
+    if (!this.signIn) {
+      this.signIn = this.vehicle.controller
+        .login()
+        .then(result => {
+          // bluelinky reports some refusals as a return value, not a throw.
+          if (result === 'login bad') {
+            throw new Error('Hyundai refused the sign-in');
+          }
+        })
+        .finally(() => {
+          this.signIn = undefined;
+        });
+    }
+    return this.signIn;
   }
 
   private getHeaders(generation: string): Record<string, string> {

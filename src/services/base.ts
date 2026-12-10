@@ -66,6 +66,12 @@ export abstract class HyundaiService {
   abstract setCurrentState(status: VehicleStatus): void;
 }
 
+// Outside the US, commands go through bluelinky, whose HTTP client has no
+// timeout. A command that never returns would keep the service's "command in
+// progress" guard up for good, refusing every later command until Homebridge
+// restarted. Generous, since some regions confirm before returning.
+export const COMMAND_TIMEOUT_MS = 1000 * 60 * 3;
+
 // Commands acknowledge HomeKit as soon as the request is accepted and then
 // keep confirming in the background, so the success and failure paths can
 // both end up calling back. HomeKit throws if a characteristic callback fires

@@ -1,4 +1,5 @@
-import { HyundaiService, once } from './base';
+import { COMMAND_TIMEOUT_MS, HyundaiService, once } from './base';
+import { withTimeout } from '../util';
 import { VehicleStatus } from 'bluelinky/dist/interfaces/common.interfaces';
 
 export class Lock extends HyundaiService {
@@ -103,7 +104,7 @@ export class Lock extends HyundaiService {
         .lock(() => respond(null))
         // usCommandClient already forced one refresh while confirming, so
         // read Hyundai's cache here rather than waking the car again.
-        .then(() => this.va.fetchStatus(false))
+        .then(() => this.va.fetchStatus(false, true))
         .catch(reason => {
           this.log.error('Lock Fail', reason);
           respond(reason);
@@ -112,11 +113,10 @@ export class Lock extends HyundaiService {
       return;
     }
 
-    this.vehicle
-      .lock()
+    withTimeout(this.vehicle.lock(), COMMAND_TIMEOUT_MS, 'Lock')
       .then(response => {
         this.log.info('Lock Response', response);
-        this.va.fetchStatus(true);
+        this.va.fetchStatus(true, true);
         respond(null);
       })
       .catch(reason => {
@@ -133,7 +133,7 @@ export class Lock extends HyundaiService {
     if (this.usCommandClient) {
       this.usCommandClient
         .unlock(() => respond(null))
-        .then(() => this.va.fetchStatus(false))
+        .then(() => this.va.fetchStatus(false, true))
         .catch(reason => {
           this.log.error('Unlock Fail', reason);
           respond(reason);
@@ -142,11 +142,10 @@ export class Lock extends HyundaiService {
       return;
     }
 
-    this.vehicle
-      .unlock()
+    withTimeout(this.vehicle.unlock(), COMMAND_TIMEOUT_MS, 'Unlock')
       .then(response => {
         this.log.info('Unlock Response', response);
-        this.va.fetchStatus(true);
+        this.va.fetchStatus(true, true);
         respond(null);
       })
       .catch(reason => {

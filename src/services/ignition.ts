@@ -1,5 +1,6 @@
 import { Logger } from 'homebridge';
-import { HyundaiService, once } from './base';
+import { COMMAND_TIMEOUT_MS, HyundaiService, once } from './base';
+import { withTimeout } from '../util';
 import {
   VehicleStartOptions,
   VehicleStatus,
@@ -76,7 +77,7 @@ export class Ignition extends HyundaiService {
         .start(this.remoteStart, () => respond(null))
         // usCommandClient already forced one refresh while confirming, so
         // read Hyundai's cache here rather than waking the car again.
-        .then(() => this.va.fetchStatus(false))
+        .then(() => this.va.fetchStatus(false, true))
         .catch(reason => {
           this.log.error('Start Fail', reason);
           respond(reason);
@@ -85,11 +86,14 @@ export class Ignition extends HyundaiService {
       return;
     }
 
-    this.vehicle
-      .start(this.remoteStart as VehicleStartOptions)
+    withTimeout(
+      this.vehicle.start(this.remoteStart as VehicleStartOptions),
+      COMMAND_TIMEOUT_MS,
+      'Start',
+    )
       .then(response => {
         this.log.info('Start Response', response);
-        this.va.fetchStatus(true);
+        this.va.fetchStatus(true, true);
         respond(null);
       })
       .catch(reason => {
@@ -106,7 +110,7 @@ export class Ignition extends HyundaiService {
     if (this.usCommandClient) {
       this.usCommandClient
         .stop(() => respond(null))
-        .then(() => this.va.fetchStatus(false))
+        .then(() => this.va.fetchStatus(false, true))
         .catch(reason => {
           this.log.error('Stop Fail', reason);
           respond(reason);
@@ -115,11 +119,10 @@ export class Ignition extends HyundaiService {
       return;
     }
 
-    this.vehicle
-      .stop()
+    withTimeout(this.vehicle.stop(), COMMAND_TIMEOUT_MS, 'Stop')
       .then(response => {
         this.log.info('Stop Response', response);
-        this.va.fetchStatus(true);
+        this.va.fetchStatus(true, true);
         respond(null);
       })
       .catch(reason => {

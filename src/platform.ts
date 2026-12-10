@@ -13,6 +13,7 @@ import { Vehicle } from 'bluelinky/dist/vehicles/vehicle';
 import { PLATFORM_NAME, PLUGIN_NAME } from './settings';
 import { VehicleAccessory } from './platformAccessory';
 import { HyundaiConfig } from './config';
+import { brandName } from './util';
 
 // Backs off the same way status polling does: a minute, doubling to an hour.
 const INITIAL_LOGIN_RETRY_MS = 1000 * 60;
@@ -176,8 +177,18 @@ export class HyundaiPlatform implements DynamicPlatformPlugin {
         retryLogin(`${brand} returned no vehicles for this account`);
         return;
       }
-      // One vehicle failing must not stop the rest being set up.
+      // One vehicle failing must not stop the rest being set up. A VIN
+      // listed twice would otherwise be registered twice under one UUID,
+      // which Homebridge refuses.
+      const seen = new Set<string>();
       for (const { vin, maxRange } of this.config.vehicles) {
+        if (seen.has(vin)) {
+          this.log.warn(
+            `Vehicle ${vin} is listed more than once - ignoring the repeat`,
+          );
+          continue;
+        }
+        seen.add(vin);
         try {
           this.setUpVehicle(client, vin, maxRange);
         } catch (e) {
@@ -338,10 +349,6 @@ function isTransientLoginError(reason: string): boolean {
   return /ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|socket hang up|timed? ?out|Response code (5\d\d|408|429)/i.test(
     reason,
   );
-}
-
-function brandName(brand: string | undefined): string {
-  return brand === 'kia' ? 'Kia' : 'Hyundai';
 }
 
 function redactCredentials(config: HyundaiConfig): HyundaiConfig {
