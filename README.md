@@ -33,7 +33,7 @@ A [Homebridge](https://homebridge.io) plugin that connects your Hyundai or Kia t
             "username": "your username / email",
             "password": "your password",
             "region": "US / CA / EU",
-            "brand": "Hyundai / Kia",
+            "brand": "hyundai / kia",
             "pin": "your pin"
         },
         "vehicles": [
@@ -55,7 +55,7 @@ A [Homebridge](https://homebridge.io) plugin that connects your Hyundai or Kia t
 ```
 
 - `vehicles.maxRange` is optional
-- `remoteStart.airCtrl` turns on the HVAC; `airTempvalue` is in Fahrenheit
+- `remoteStart.airCtrl` turns on the HVAC; `airTempvalue` is in Fahrenheit in the US and Celsius elsewhere (Europe 14–30, Canada 16–32). A Fahrenheit value entered outside the US is converted
 - `remoteStart.igniOnDuration` is the run time in minutes, 1–10. Values outside that range are clamped (with a warning in the log), since the vehicle refuses them
 
 ### Keeping status current
@@ -73,7 +73,7 @@ Failed requests back off exponentially up to an hour, so an outage doesn't turn 
 
 ### Seeing estimated range
 
-Set `maxRange` on the vehicle to its realistic full-tank range and the battery level becomes a fuel gauge — 246 miles against a `maxRange` of 570 reads as 43%. Left unset, the plugin treats the highest range it has ever seen as 100%, which usually means it sits at 100% until you happen to observe a fuller tank.
+Set `maxRange` on the vehicle to its realistic full-tank range and the battery level becomes a fuel gauge — 246 miles against a `maxRange` of 570 reads as 43%. Left unset, the plugin treats the highest range it has ever seen as 100% (remembered across restarts), which usually means it sits at 100% until you happen to observe a fuller tank.
 
 Battery level only appears on the accessory's settings page, though. For a tile you can actually see, set `showRangeSensor`:
 
@@ -116,7 +116,7 @@ A `3` means the plugin has not yet had a successful status fetch, so it does not
 | `Battery Level`      | `0`–`100` | Percent. Uses the HV battery charge if the vehicle reports one, otherwise range as a percentage of the highest range seen. |
 | `Charging State`     | `0`       | Not charging                                                                                                               |
 |                      | `1`       | Charging                                                                                                                   |
-|                      | `2`       | Not chargeable — also the value before any status arrives                                                                  |
+|                      | `2`       | Not chargeable — the vehicle reports no charging state                                                                     |
 | `Status Low Battery` | `0`       | Normal                                                                                                                     |
 |                      | `1`       | Low (below 25%)                                                                                                            |
 

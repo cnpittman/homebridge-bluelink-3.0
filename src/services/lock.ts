@@ -1,5 +1,10 @@
-import { COMMAND_TIMEOUT_MS, HyundaiService, once } from './base';
-import { withTimeout } from '../util';
+import {
+  COMMAND_TIMEOUT_MS,
+  HyundaiService,
+  US_COMMAND_TIMEOUT_MS,
+  once,
+} from './base';
+import { describeError, withTimeout } from '../util';
 import { VehicleStatus } from 'bluelinky/dist/interfaces/common.interfaces';
 
 export class Lock extends HyundaiService {
@@ -7,6 +12,7 @@ export class Lock extends HyundaiService {
   private isLocked?: boolean;
   private resetTimer?: NodeJS.Timeout;
   private commandInFlight = false;
+  private commandFinishedAt = 0;
   name = 'Doors';
   serviceType = 'LockMechanism';
 
@@ -50,16 +56,16 @@ export class Lock extends HyundaiService {
         }
 
         this.shouldLock = shouldLock;
-        if (shouldLock) {
-          this.lock(cb);
-        } else {
-          this.unlock(cb);
-        }
+        this.send(shouldLock, cb);
       });
   }
-  setCurrentState(status: VehicleStatus): void {
-    if (status.chassis.locked !== this.isLocked) {
-      this.isLocked = status.chassis.locked;
+  setCurrentState(status: VehicleStatus, readStartedAt: number): void {
+    const locked = status.chassis?.locked;
+    // A status with no lock reading says nothing about the doors. Taking it
+    // as one logged "Vehicle is Unlocked", told HomeKit the state was
+    // unknown and settled the target to unlocked. Keep the last real one.
+    if (typeof locked === 'boolean' && locked !== this.isLocked) {
+      this.isLocked = locked;
       this.log.info(`Vehicle is ${this.isLocked ? 'Locked' : 'Unlocked'}`);
       this.service?.updateCharacteristic(
         this.Characteristic.LockCurrentState,
@@ -71,6 +77,13 @@ export class Lock extends HyundaiService {
     // status poll landing mid-command settles it back to the old state and
     // the lock appears to snap back before the car has acted.
     if (this.commandInFlight) {
+      return;
+    }
+    // Likewise a read that began before the command finished: it can carry
+    // the state from before the car acted, and the read made after the
+    // command is already queued behind it. The reset timer still settles if
+    // that one never arrives.
+    if (readStartedAt < this.commandFinishedAt) {
       return;
     }
     this.settle();
@@ -94,66 +107,57 @@ export class Lock extends HyundaiService {
       this.lockTargetState,
     );
   }
-  lock(cb): void {
-    this.log.info('Locking Vehicle');
+
+  private send(shouldLock: boolean, cb): void {
+    const label = shouldLock ? 'Lock' : 'Unlock';
+    this.log.info(`${shouldLock ? 'Locking' : 'Unlocking'} Vehicle`);
     const respond = once(cb);
     this.commandInFlight = true;
 
-    if (this.usCommandClient) {
-      this.usCommandClient
-        .lock(() => respond(null))
-        // usCommandClient already forced one refresh while confirming, so
-        // read Hyundai's cache here rather than waking the car again.
-        .then(() => this.va.fetchStatus(false, true))
-        .catch(reason => {
-          this.log.error('Lock Fail', reason);
-          respond(reason);
-        })
-        .finally(() => this.commandFinished());
-      return;
-    }
+    const us = this.usCommandClient;
+    const command = us
+      ? withTimeout(
+          shouldLock
+            ? us.lock(() => respond(null))
+            : us.unlock(() => respond(null)),
+          US_COMMAND_TIMEOUT_MS,
+          label,
+        ).then(() => false)
+      : withTimeout(
+          shouldLock ? this.vehicle.lock() : this.vehicle.unlock(),
+          COMMAND_TIMEOUT_MS,
+          label,
+        ).then(response => {
+          this.log.info(`${label} Response`, response);
+          respond(null);
+          return true;
+        });
 
-    withTimeout(this.vehicle.lock(), COMMAND_TIMEOUT_MS, 'Lock')
-      .then(response => {
-        this.log.info('Lock Response', response);
-        this.va.fetchStatus(true, true);
-        respond(null);
+    command
+      // The read that shows what the car did. In the US this reads Hyundai's
+      // cache: the command is only reported complete once the vehicle has
+      // answered, which is also when it reports its new state. Elsewhere
+      // bluelinky returns as soon as the request is accepted, so ask the
+      // vehicle.
+      .then(force => {
+        this.commandFinished();
+        this.va.fetchStatus(force, true);
       })
       .catch(reason => {
-        this.log.error('Lock Fail', reason);
-        respond(reason);
-      })
-      .finally(() => this.commandFinished());
+        this.log.error(`${label} Fail`, describeError(reason));
+        // Always as an error: bluelinky's Canadian client can reject with
+        // undefined, which HomeKit would be told was a success.
+        respond(
+          reason instanceof Error ? reason : new Error(describeError(reason)),
+        );
+        this.commandFinished();
+        // Nothing was sent, so stop showing it as under way. Left for the
+        // reset timer, the tile kept spinning for a minute after the
+        // command had already failed.
+        this.settle();
+      });
   }
-  unlock(cb): void {
-    this.log.info('Unlocking Vehicle');
-    const respond = once(cb);
-    this.commandInFlight = true;
 
-    if (this.usCommandClient) {
-      this.usCommandClient
-        .unlock(() => respond(null))
-        .then(() => this.va.fetchStatus(false, true))
-        .catch(reason => {
-          this.log.error('Unlock Fail', reason);
-          respond(reason);
-        })
-        .finally(() => this.commandFinished());
-      return;
-    }
-
-    withTimeout(this.vehicle.unlock(), COMMAND_TIMEOUT_MS, 'Unlock')
-      .then(response => {
-        this.log.info('Unlock Response', response);
-        this.va.fetchStatus(true, true);
-        respond(null);
-      })
-      .catch(reason => {
-        this.log.error('Unlock Fail', reason);
-        respond(reason);
-      })
-      .finally(() => this.commandFinished());
-  }
   get lockCurrentState(): number {
     const { LockCurrentState } = this.Characteristic;
 
@@ -168,12 +172,12 @@ export class Lock extends HyundaiService {
   get lockTargetState(): number {
     const { LockTargetState } = this.Characteristic;
 
-    return this.shouldLock
-      ? LockTargetState.SECURED
-      : LockTargetState.UNSECURED;
-  }
-  get shouldLock(): boolean {
-    return this._shouldLock === undefined ? !!this.isLocked : this._shouldLock;
+    const shouldLock = this._shouldLock ?? this.isLocked;
+    // No request pending and no reading yet: keep what HomeKit already has.
+    if (shouldLock === undefined) {
+      return this.cachedValue(LockTargetState, LockTargetState.UNSECURED);
+    }
+    return shouldLock ? LockTargetState.SECURED : LockTargetState.UNSECURED;
   }
   set shouldLock(value: boolean) {
     this._shouldLock = value;
@@ -182,6 +186,7 @@ export class Lock extends HyundaiService {
 
   private commandFinished(): void {
     this.commandInFlight = false;
+    this.commandFinishedAt = Date.now();
     // Start the reset over from here, so there is always one after the
     // command - the one armed when it was sent may have come and gone while
     // it was still in flight.
@@ -205,8 +210,21 @@ export class Lock extends HyundaiService {
       if (this.commandInFlight) {
         return;
       }
+      // Nor while the read made after the command is still out. Settling
+      // here would put back the reading from before the car acted, only for
+      // that read to correct it moments later. Every read is bounded, so
+      // this ends; if it fails, the next pass settles.
+      if (this.va.reading) {
+        this.scheduleReset();
+        return;
+      }
       this.settle();
-      this.va.fetchStatus();
+      // As a post-command read, so it is not dropped while polling is
+      // backing off. When the read right after the command failed, this was
+      // the one meant to correct the state settled just above, and the
+      // failure's own backoff always swallowed it.
+      this.va.fetchStatus(false, true);
     }, 1000 * 60);
+    this.resetTimer.unref?.();
   }
 }

@@ -14,27 +14,41 @@ import { VehicleStatus } from 'bluelinky/dist/interfaces/common.interfaces';
 export class Range extends HyundaiService {
   private maxRange?: number;
   private currentRange?: number;
+  private hasStatus = false;
   name = 'Range';
   serviceType = 'HumiditySensor';
 
   initService(): void {
-    this.maxRange = this.accessory.context.device.maxRange;
+    this.maxRange = this.startingMaxRange;
 
+    const { CurrentRelativeHumidity } = this.Characteristic;
+    // Until a status arrives, answer with what HomeKit already had rather
+    // than 0% - see cachedValue.
     this.service
-      ?.getCharacteristic(this.Characteristic.CurrentRelativeHumidity)
-      .on('get', cb => cb(null, this.rangePct));
+      ?.getCharacteristic(CurrentRelativeHumidity)
+      .on('get', cb =>
+        cb(
+          null,
+          this.hasStatus
+            ? this.rangePct
+            : this.cachedValue(CurrentRelativeHumidity, 0),
+        ),
+      );
   }
 
   setCurrentState(status: VehicleStatus): void {
-    this.currentRange = status.engine.range;
+    this.hasStatus = true;
+    this.currentRange = status.engine?.range;
 
     // Track the best range seen, so an unset or conservative maxRange still
     // produces a sane percentage instead of pinning at 100.
     if (
-      this.currentRange !== undefined &&
+      typeof this.currentRange === 'number' &&
+      this.currentRange > 0 &&
       (!this.maxRange || this.currentRange > this.maxRange)
     ) {
       this.maxRange = this.currentRange;
+      this.rememberMaxRange(this.maxRange);
     }
 
     this.service?.updateCharacteristic(

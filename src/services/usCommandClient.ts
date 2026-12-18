@@ -4,6 +4,7 @@ import {
   VehicleStartOptions,
   VehicleStatus,
 } from 'bluelinky/dist/interfaces/common.interfaces';
+import { describeError, withTimeout } from '../util';
 
 // Hyundai's US backend accepts a lock/unlock/start/stop request and returns
 // 200 immediately, but that only means the request was queued - not that the
@@ -57,6 +58,14 @@ const TRANSACTION_TIMEOUT_MS = 120000;
 // cellular and takes up to a minute.
 const REQUEST_TIMEOUT_MS = 120000;
 
+// Token refresh and sign-in go through bluelinky, whose HTTP client has no
+// timeout either. They do not wake the car, so they get far less.
+const SESSION_TIMEOUT_MS = 30000;
+
+// How long to live with bluelinky's guessed generation when Hyundai answers
+// but reports none for this vehicle, before asking again.
+const GENERATION_RETRY_MS = 1000 * 60 * 60;
+
 // The parts of Hyundai's raw vehicleStatus that bluelinky's parser reads.
 // Flags such as doorOpen come back as 0/1 numbers, hence the coercions in
 // toVehicleStatus.
@@ -94,6 +103,7 @@ export class UsCommandClient {
   private generation?: string;
   private generationLookup?: Promise<string>;
   private signIn?: Promise<void>;
+  private generationRetryAt = 0;
 
   constructor(
     private readonly vehicle: AmericanVehicle,
@@ -114,6 +124,9 @@ export class UsCommandClient {
   private async getGeneration(): Promise<string> {
     if (this.generation) {
       return this.generation;
+    }
+    if (Date.now() < this.generationRetryAt) {
+      return this.vehicle.vehicleConfig.generation;
     }
     // Commands can overlap; without this each one starts its own lookup.
     if (this.generationLookup) {
@@ -139,14 +152,25 @@ export class UsCommandClient {
       const url =
         `${this.vehicle.controller.environment.baseUrl}` +
         `/ac/v2/enrollment/details/${username}`;
-      const headers = this.getAccountHeaders();
-      this.log.debug(`GET ${url}`, JSON.stringify(redactHeaders(headers)));
-
-      const response = await fetch(url, {
-        method: 'GET',
-        headers,
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      });
+      const send = (): Promise<Response> => {
+        // Rebuilt per attempt, so a retry carries the new token.
+        const headers = this.getAccountHeaders();
+        this.log.debug(`GET ${url}`, JSON.stringify(redactHeaders(headers)));
+        return fetch(url, {
+          method: 'GET',
+          headers,
+          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        });
+      };
+      let response = await send();
+      // As in request(): without this, a dead session made the lookup fall
+      // back to bluelinky's guess, and the command that followed signed in
+      // again and was then sent with the wrong generation.
+      if (response.status === 401) {
+        await safeText(response);
+        await this.signInAgain();
+        response = await send();
+      }
       const text = await safeText(response);
       // Deliberately not logging the body. This response carries the account
       // holder's address, phone number and billing account, plus the same
@@ -179,10 +203,16 @@ export class UsCommandClient {
         'Enrollment details did not report a generation for this vehicle - ' +
           `falling back to ${fallback}`,
       );
+      // Hyundai answered and simply has no generation for this vehicle.
+      // Asking again on every status poll would not change that, so wait
+      // before the next try. A failed request is different - see below.
+      if (response.ok) {
+        this.generationRetryAt = Date.now() + GENERATION_RETRY_MS;
+      }
     } catch (error) {
       this.log.warn(
         `Could not read telematics generation, falling back to ${fallback}`,
-        error,
+        describeError(error),
       );
     }
 
@@ -226,7 +256,8 @@ export class UsCommandClient {
       ...options,
     };
     // Config may leave this out even though bluelinky types it as required.
-    const igniOnDuration = merged.igniOnDuration ?? 5;
+    // The longest run, as the settings UI defaults to and bluelinky uses.
+    const igniOnDuration = merged.igniOnDuration ?? 10;
     const body = {
       Ims: 0,
       airCtrl: +merged.airCtrl,
@@ -387,7 +418,7 @@ export class UsCommandClient {
         this.log.debug(
           `${label} transaction check ${attempt} could not reach Hyundai, ` +
             'will try again',
-          error,
+          describeError(error),
         );
         continue;
       }
@@ -500,7 +531,7 @@ export class UsCommandClient {
     try {
       return await this.readVehicleStatus(refresh);
     } catch (error) {
-      this.log.warn('Failed to read vehicle status', error);
+      this.log.warn('Failed to read vehicle status', describeError(error));
       return undefined;
     }
   }
@@ -556,10 +587,14 @@ export class UsCommandClient {
   // both tokens.
   private async ensureSession(): Promise<void> {
     try {
-      await this.vehicle.controller.refreshAccessToken();
+      await withTimeout(
+        this.vehicle.controller.refreshAccessToken(),
+        SESSION_TIMEOUT_MS,
+        'Token refresh',
+      );
     } catch (error) {
       this.log.warn('Could not refresh the Hyundai session, signing in again');
-      this.log.debug('Token refresh error', error);
+      this.log.debug('Token refresh error', describeError(error));
       await this.signInAgain();
     }
   }
@@ -568,13 +603,22 @@ export class UsCommandClient {
   // once rather than once each.
   private signInAgain(): Promise<void> {
     if (!this.signIn) {
-      this.signIn = this.vehicle.controller
-        .login()
+      this.signIn = withTimeout(
+        this.vehicle.controller.login(),
+        SESSION_TIMEOUT_MS,
+        'Sign-in',
+      )
         .then(result => {
           // bluelinky reports some refusals as a return value, not a throw.
           if (result === 'login bad') {
             throw new Error('Hyundai refused the sign-in');
           }
+        })
+        // Rethrown as text only: bluelinky's sign-in error carries the
+        // request it made, password included, and callers log what they
+        // catch.
+        .catch(error => {
+          throw new Error(`Sign-in failed: ${describeError(error)}`);
         })
         .finally(() => {
           this.signIn = undefined;
@@ -671,8 +715,9 @@ function toVehicleStatus(raw: RawVehicleStatus): VehicleStatus {
       ignition: raw.engine as boolean,
       accessory: raw.acc as boolean,
       // EVs report range under evStatus; everything else as distance to empty.
+      // `??`, not bluelinky's `||`: an EV at 0 is at 0, not "no reading".
       range: (raw.evStatus?.drvDistance?.[0]?.rangeByFuel?.totalAvailableRange
-        ?.value || raw.dte?.value) as number,
+        ?.value ?? raw.dte?.value) as number,
       charging: raw.evStatus?.batteryCharge,
       batteryCharge12v: raw.battery?.batSoc,
       batteryChargeHV: raw.evStatus?.batteryStatus,

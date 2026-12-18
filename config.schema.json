@@ -105,6 +105,7 @@
           "airTempvalue": {
             "type": "number",
             "title": "Desired temperature",
+            "description": "Fahrenheit in the United States. Celsius elsewhere (Europe 14-30, Canada 16-32); a Fahrenheit value entered there is converted.",
             "required": false,
             "placeholder": 72
           },
@@ -125,6 +126,7 @@
         "required": false,
         "default": 15,
         "minimum": 5,
+        "maximum": 10080,
         "description": "How often to read Hyundai's cached vehicle status. This does not contact the car, so it uses none of its battery. Lower values keep HomeKit closer to the Bluelink app. Minimum 5."
       },
       "forceRefreshInterval": {
@@ -133,6 +135,7 @@
         "required": false,
         "default": 0,
         "minimum": 0,
+        "maximum": 10080,
         "description": "How often to wake the vehicle for a live reading. This DOES use the car's 12V battery and counts against Hyundai's daily limits. 0 disables it (recommended) - the car reports in on its own when anything happens to it. Minimum 60 when enabled."
       },
       "showRangeSensor": {

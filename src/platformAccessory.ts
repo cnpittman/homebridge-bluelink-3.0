@@ -8,7 +8,7 @@ import { HyundaiConfig } from './config';
 import { HyundaiPlatform } from './platform';
 import initServices from './services';
 import { UsCommandClient } from './services/usCommandClient';
-import { brandName, withTimeout } from './util';
+import { brandName, describeError, withTimeout } from './util';
 
 // Two very different reads share one endpoint:
 //
@@ -31,6 +31,10 @@ const MIN_STATUS_INTERVAL_MIN = 5;
 // cached interval so they cannot be turned into a battery drain by accident.
 const DEFAULT_FORCE_REFRESH_INTERVAL_MIN = 0;
 const MIN_FORCE_REFRESH_INTERVAL_MIN = 60;
+// A week. Timers cannot hold a delay past 2^31-1 ms (about 35,791 minutes):
+// Node replaces a longer one with 1 ms, turning a very long interval into a
+// poll on every tick.
+const MAX_INTERVAL_MIN = 60 * 24 * 7;
 
 // If Hyundai is erroring, back off rather than keeping to the schedule -
 // doubling up to an hour, reset by the first success.
@@ -67,12 +71,21 @@ export class VehicleAccessory extends EventEmitter {
   // at all - see UsCommandClient. For the US region only, commands go through
   // that instead. One per vehicle, shared by every service, so the telematics
   // generation is looked up and cached once.
+  get region(): string | undefined {
+    return (this.vehicle as AmericanVehicle).region;
+  }
+
+  // Whether a status read is under way or waiting its turn.
+  get reading(): boolean {
+    return this.isFetching || !!this.queuedFetch;
+  }
+
   get usCommandClient(): UsCommandClient | undefined {
     // bluelinky's Vehicle.region is typed as its REGIONS enum, but the enum's
     // values are just the region code strings ('US' | 'CA' | 'EU') - comparing
     // against the literal avoids a runtime require() into bluelinky's
     // internals for something that is only ever used as a type elsewhere.
-    if ((this.vehicle as AmericanVehicle).region !== 'US') {
+    if (this.region !== 'US') {
       return undefined;
     }
     if (!this._usCommandClient) {
@@ -99,9 +112,12 @@ export class VehicleAccessory extends EventEmitter {
   private schedulePolling(): void {
     const config = <HyundaiConfig>this.platform.config;
 
-    const statusMinutes = Math.max(
-      MIN_STATUS_INTERVAL_MIN,
-      minutesFromConfig(config.statusInterval, DEFAULT_STATUS_INTERVAL_MIN),
+    const statusMinutes = Math.min(
+      MAX_INTERVAL_MIN,
+      Math.max(
+        MIN_STATUS_INTERVAL_MIN,
+        minutesFromConfig(config.statusInterval, DEFAULT_STATUS_INTERVAL_MIN),
+      ),
     );
     this.platform.log.debug(
       `Reading cached status every ${statusMinutes} minutes`,
@@ -117,7 +133,10 @@ export class VehicleAccessory extends EventEmitter {
     );
     let forceTimer: NodeJS.Timeout | undefined;
     if (forceMinutes > 0) {
-      const minutes = Math.max(MIN_FORCE_REFRESH_INTERVAL_MIN, forceMinutes);
+      const minutes = Math.min(
+        MAX_INTERVAL_MIN,
+        Math.max(MIN_FORCE_REFRESH_INTERVAL_MIN, forceMinutes),
+      );
       this.platform.log.info(
         `Forcing a live vehicle refresh every ${minutes} minutes. This wakes ` +
           'the car and uses its 12V battery - cached reads alone are enough ' +
@@ -155,6 +174,7 @@ export class VehicleAccessory extends EventEmitter {
     }
 
     this.isFetching = true;
+    const startedAt = Date.now();
     // US status reads go through the same client as commands, whose headers
     // Hyundai still answers - see UsCommandClient.status. Other regions keep
     // bluelinky's.
@@ -166,7 +186,7 @@ export class VehicleAccessory extends EventEmitter {
         this.platform.log.debug('Received status update', response);
         this.backoffMs = 0;
         this.backoffUntil = 0;
-        this.emit('update', <VehicleStatus>response);
+        this.emit('update', <VehicleStatus>response, startedAt);
       })
       .catch(error => {
         this.backoffMs = this.backoffMs
@@ -177,7 +197,8 @@ export class VehicleAccessory extends EventEmitter {
           `Status fetch error, retrying in ${Math.round(
             this.backoffMs / 1000,
           )}s`,
-          error,
+          // As text, never the error itself - see describeError.
+          describeError(error),
         );
       })
       .finally(() => {
@@ -199,7 +220,9 @@ export class VehicleAccessory extends EventEmitter {
       )
       .setCharacteristic(
         this.platform.Characteristic.Model,
-        this.accessory.context.device.name,
+        // Not every account gives a vehicle a name, and HomeKit rejects an
+        // empty one.
+        this.accessory.context.device.name || this.accessory.context.device.vin,
       )
       .setCharacteristic(
         this.platform.Characteristic.SerialNumber,

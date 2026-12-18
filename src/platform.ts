@@ -13,11 +13,18 @@ import { Vehicle } from 'bluelinky/dist/vehicles/vehicle';
 import { PLATFORM_NAME, PLUGIN_NAME } from './settings';
 import { VehicleAccessory } from './platformAccessory';
 import { HyundaiConfig } from './config';
-import { brandName } from './util';
+import { brandName, describeError, withTimeout } from './util';
 
 // Backs off the same way status polling does: a minute, doubling to an hour.
 const INITIAL_LOGIN_RETRY_MS = 1000 * 60;
 const MAX_LOGIN_RETRY_MS = 1000 * 60 * 60;
+
+// bluelinky's HTTP client has no timeout, so a sign-in the server accepted
+// and never answered would otherwise be waited on forever - and the retry
+// only runs once a sign-in has finished.
+const LOGIN_TIMEOUT_MS = 1000 * 60 * 3;
+
+const MAX_UNCLEAR_REFUSALS = 3;
 
 export class HyundaiPlatform implements DynamicPlatformPlugin {
   public readonly Service: typeof Service;
@@ -35,6 +42,7 @@ export class HyundaiPlatform implements DynamicPlatformPlugin {
     this.Service = this.api.hap.Service;
     this.Characteristic = this.api.hap.Characteristic;
     this.config = <HyundaiConfig>config;
+    normaliseCredentials(this.config);
     // When this event is fired it means Homebridge has restored all cached accessories from disk.
     // Dynamic Platform plugins should only register new accessories after this event was fired,
     // in order to ensure they weren't added to homebridge already. This event can also be used
@@ -45,7 +53,7 @@ export class HyundaiPlatform implements DynamicPlatformPlugin {
       try {
         this.discoverDevices();
       } catch (e) {
-        log.error('discoverDevices Error', e);
+        log.error('discoverDevices Error', describeError(e));
       }
     });
   }
@@ -80,7 +88,51 @@ export class HyundaiPlatform implements DynamicPlatformPlugin {
       );
       return;
     }
-    if (!this.config.vehicles?.length) {
+    // config.json is hand-editable. One entry that is not an object, or has
+    // no VIN, used to stop the whole platform on a TypeError from deep
+    // inside the UUID generator.
+    if (
+      this.config.vehicles !== undefined &&
+      !Array.isArray(this.config.vehicles)
+    ) {
+      // Before the cleanup below, which would read "not a list" as "no
+      // vehicles" and delete every accessory over a typo.
+      this.log.error(
+        '"vehicles" in the config must be a list - fix it in the Homebridge ' +
+          'UI or in config.json.',
+      );
+      return;
+    }
+    const configured = (this.config.vehicles ?? []).flatMap((entry, index) => {
+      const vin =
+        entry && typeof entry.vin === 'string' ? entry.vin.trim() : '';
+      if (!vin) {
+        this.log.warn(`Ignoring vehicle ${index + 1} in the config - no VIN`);
+        return [];
+      }
+      return [{ vin, maxRange: entry.maxRange }];
+    });
+
+    // Take away accessories whose VIN has left the config. Done before the
+    // "no vehicles" return: after it, removing the last VIN left its
+    // accessory in HomeKit for good. Only when there is a list to go by,
+    // though - a missing or misspelt "vehicles" key is not an instruction to
+    // delete everything, rooms and automations included.
+    const uuids = configured.map(({ vin }) => this.api.hap.uuid.generate(vin));
+    const listed = Array.isArray(this.config.vehicles);
+    for (const accessory of this.accessories) {
+      if (listed && !uuids.includes(accessory.UUID)) {
+        this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [
+          accessory,
+        ]);
+        this.log.info(
+          'Removing existing accessory from cache:',
+          accessory.displayName,
+        );
+      }
+    }
+
+    if (!configured.length) {
       this.log.error(
         'No vehicles configured - add at least one VIN before this plugin ' +
           'can do anything.',
@@ -120,7 +172,7 @@ export class HyundaiPlatform implements DynamicPlatformPlugin {
     // returns, and take only the vehicle list from the events.
     let vehicles: Vehicle[] = [];
     client.on('ready', ready => {
-      vehicles = ready;
+      vehicles = Array.isArray(ready) ? ready : [];
     });
     // Handled from login()'s result below. The listener is still needed:
     // emitting 'error' with none attached would throw inside bluelinky.
@@ -142,10 +194,25 @@ export class HyundaiPlatform implements DynamicPlatformPlugin {
       setTimeout(() => void attemptLogin(), loginRetryMs).unref?.();
     };
 
+    let setUp = false;
+    let unclearRefusals = 0;
     const attemptLogin = async (): Promise<void> => {
+      // A sign-in that timed out is abandoned, not cancelled, so it can
+      // still finish while a later one is under way. Whichever succeeds
+      // first sets the vehicles up; nothing after that does it again.
+      if (setUp) {
+        return;
+      }
       vehicles = [];
       // Never rejects - bluelinky catches internally - but be sure of it.
-      const result: unknown = await client.login().catch(error => error);
+      const result: unknown = await withTimeout(
+        client.login(),
+        LOGIN_TIMEOUT_MS,
+        'Sign-in',
+      ).catch(error => error);
+      if (setUp) {
+        return;
+      }
 
       // US and Europe: the login threw.
       if (result instanceof Error) {
@@ -155,11 +222,27 @@ export class HyundaiPlatform implements DynamicPlatformPlugin {
           this.log.error(
             `${brand} rejected the login - check the username, password ` +
               'and region, then restart Homebridge.',
-            result,
+            // As text, never the error itself: it carries the sign-in
+            // request, and the logger would print the password with it.
+            describeError(result),
           );
           return;
         }
-        this.log.error('Client Error', result);
+        // Europe's sign-in answers "no auth code" both for a wrong password
+        // and when its newer sign-in service is briefly down, and nothing
+        // tells them apart. Try a few times before taking it as a refusal.
+        if (
+          isUnclearRefusal(result) &&
+          ++unclearRefusals >= MAX_UNCLEAR_REFUSALS
+        ) {
+          this.log.error(
+            `${brand} keeps refusing the login - check the username, ` +
+              'password and region, then restart Homebridge.',
+            describeError(result),
+          );
+          return;
+        }
+        this.log.error('Client Error', describeError(result));
         retryLogin('Login failed');
         return;
       }
@@ -180,8 +263,9 @@ export class HyundaiPlatform implements DynamicPlatformPlugin {
       // One vehicle failing must not stop the rest being set up. A VIN
       // listed twice would otherwise be registered twice under one UUID,
       // which Homebridge refuses.
+      setUp = true;
       const seen = new Set<string>();
-      for (const { vin, maxRange } of this.config.vehicles) {
+      for (const { vin, maxRange } of configured) {
         if (seen.has(vin)) {
           this.log.warn(
             `Vehicle ${vin} is listed more than once - ignoring the repeat`,
@@ -192,25 +276,10 @@ export class HyundaiPlatform implements DynamicPlatformPlugin {
         try {
           this.setUpVehicle(client, vin, maxRange);
         } catch (e) {
-          this.log.error(`Failed to set up vehicle ${vin}`, e);
+          this.log.error(`Failed to set up vehicle ${vin}`, describeError(e));
         }
       }
     };
-
-    const uuids = (<HyundaiConfig>this.config).vehicles?.map(({ vin }) =>
-      this.api.hap.uuid.generate(vin),
-    );
-    for (const accessory of this.accessories) {
-      if (!uuids?.includes(accessory.UUID)) {
-        this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [
-          accessory,
-        ]);
-        this.log.info(
-          'Removing existing accessory from cache:',
-          accessory.displayName,
-        );
-      }
-    }
 
     void attemptLogin();
   }
@@ -293,11 +362,14 @@ export class HyundaiPlatform implements DynamicPlatformPlugin {
       return;
     }
 
-    // the accessory does not yet exist, so we need to create it
-    this.log.info('Adding new accessory:', vehicle.nickname());
+    // the accessory does not yet exist, so we need to create it. Not every
+    // account gives a vehicle a name, and Homebridge refuses to create an
+    // accessory without one.
+    const name = vehicle.nickname() || vehicle.name() || vin;
+    this.log.info('Adding new accessory:', name);
 
     // create a new accessory
-    const accessory = new this.api.platformAccessory(vehicle.nickname(), uuid);
+    const accessory = new this.api.platformAccessory(name, uuid);
 
     // store a copy of the device object in the `accessory.context`
     // the `context` property can be used to store any data about the accessory you may need
@@ -333,12 +405,23 @@ function findVehicle(client: BlueLinky, vin: string): Vehicle | undefined {
 function isLoginRejected(error: unknown): boolean {
   const status = (error as { source?: { statusCode?: number } })?.source
     ?.statusCode;
+  if (status !== undefined) {
+    return status >= 400 && status < 500 && status !== 408 && status !== 429;
+  }
+  // bluelinky's own check for a blank username or password.
+  const message = (error as { message?: unknown })?.message;
+  return typeof message === 'string' && /must be defined/i.test(message);
+}
+
+// bluelinky's European sign-in reports refused credentials as a plain error
+// with no HTTP status, which read as a passing fault and was retried on a
+// timer for good. The same errors appear when the first of its two sign-in
+// routes fails for any reason, so one of them alone proves nothing.
+function isUnclearRefusal(error: unknown): boolean {
+  const message = (error as { message?: unknown })?.message;
   return (
-    status !== undefined &&
-    status >= 400 &&
-    status < 500 &&
-    status !== 408 &&
-    status !== 429
+    typeof message === 'string' &&
+    /sign In didn't work|AuthCode was not found/i.test(message)
   );
 }
 
@@ -349,6 +432,25 @@ function isTransientLoginError(reason: string): boolean {
   return /ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|socket hang up|timed? ?out|Response code (5\d\d|408|429)/i.test(
     reason,
   );
+}
+
+// config.json is hand-editable, and bluelinky matches region and brand
+// exactly: "Kia" or "us" dies on "Constructor Kia is not managed" or "Your
+// region is not supported yet". Written back, so every reader agrees.
+function normaliseCredentials(config: HyundaiConfig): void {
+  const credentials = config.credentials as
+    | { region?: unknown; brand?: unknown }
+    | undefined;
+  if (!credentials || typeof credentials !== 'object') {
+    return;
+  }
+  if (typeof credentials.region === 'string') {
+    credentials.region = credentials.region.trim().toUpperCase();
+  }
+  credentials.brand =
+    typeof credentials.brand === 'string' && credentials.brand.trim()
+      ? credentials.brand.trim().toLowerCase()
+      : 'hyundai';
 }
 
 function redactCredentials(config: HyundaiConfig): HyundaiConfig {
